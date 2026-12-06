@@ -99,6 +99,7 @@ switch (cmd) {
     const end = args.indexOf('--')
     const [target, message] = end < 0 ? args : args.slice(end + 1)
     const t = get(target)
+    if (t.failSendOnce) { delete t.failSendOnce; fs.writeFileSync(db, JSON.stringify(state)); process.exit(1) }
     if ((t.status?.state === 'blocked' && !args.includes('--force')) ||
       (args.includes('--if') && t.status?.state !== value('--if'))) process.exit(10)
     if ('sendStatus' in t) t.status = t.sendStatus
@@ -550,6 +551,31 @@ test('in-place relaunch gates the note and refuses another attempt while the age
   f.error('RELAUNCH_PENDING', 'relaunch', ...lane)
   assert.equal(f.state().calls.filter(c => c[0] === 'send' && c.includes(a.terminal)).length, 1)
   assert.equal(f.state().terminals.find(t => t.address === a.terminal).message, 'codex --no-daemon resume --last')
+})
+
+test('in-place relaunch recovers cleanly after a second reboot or a failed send', t => {
+  const f = fixture(t)
+  f.ok('worktree', 'create', ...lane)
+  const a = f.ok(...assign, '--cmd', '["codex","--no-daemon"]', '--task', 'run', '--keep')
+  // Reboot #1: shell pid 4100; agent does not report OSC 7501 synchronously during relaunch.
+  updateTerminal(f, a.terminal, { state: 'live', argv: ['/bin/zsh', '-l'], status: null, reason: null, pid: 4100, created_ms: 1000 })
+  const first = f.ok('relaunch', ...lane)
+  assert.deepEqual([first.mode, first.noteSent], ['in-place', false])
+  // Same recovery shell instance is still booting: duplicate relaunch must stay refused.
+  f.error('RELAUNCH_PENDING', 'relaunch', ...lane)
+  // Reboot #2: core restarted, new recovery shell pid 5200 arrives with status: null.
+  updateTerminal(f, a.terminal, { state: 'live', argv: ['/bin/zsh', '-l'], status: null, reason: null, pid: 5200, created_ms: 2000 })
+  const second = f.ok('relaunch', ...lane)
+  assert.equal(second.mode, 'in-place')
+  assert.equal(second.terminal, a.terminal)
+  // Reboot #3 where hc send fails mid-flight: phase must become send-failed so retry succeeds.
+  updateTerminal(f, a.terminal, { state: 'live', argv: ['/bin/zsh', '-l'], status: null, reason: null, pid: 6300, created_ms: 3000, failSendOnce: true })
+  f.error('COMMAND_FAILED', 'relaunch', ...lane)
+  const retry = f.ok('relaunch', ...lane)
+  assert.equal(retry.mode, 'in-place')
+  const saved = JSON.parse(fs.readFileSync(path.join(f.repo, '.herdr-orch', 'state', 'widgets.json'), 'utf8'))
+  const phases = saved.lanes.core.dispatches[0].relaunches.map(x => x.phase)
+  assert.deepEqual(phases, ['superseded', 'superseded', 'send-failed', 'pending'])
 })
 
 test('shared checkout refuses implicit last session and accepts an explicit session command', t => {

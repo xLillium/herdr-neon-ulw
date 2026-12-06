@@ -22,7 +22,7 @@ const mutations = [
   ['resume readiness', 'scripts/herdr-orch.mjs',
     "  const meta = hc(['get', terminal, '--json'])\n  if (meta.state !== 'live' || osc7501(meta.status)?.state !== 'idle') return null\n  return optional(() => hc(['send', '--json', '--if', 'idle', '--', terminal, note]))",
     "  return optional(() => hc(['send', '--json', '--', terminal, note]))", 'in-place relaunch gates'],
-  ['pending relaunch', 'scripts/herdr-orch.mjs', "if (entry.relaunches?.some(r => r.phase === 'pending') && !row.report)", 'if (false)', 'in-place relaunch gates'],
+  ['pending relaunch', 'scripts/herdr-orch.mjs', "if (pendingInPlace.some(r => sameRecoveryShell(r, meta)))", 'if (false)', 'in-place relaunch gates'],
   ['session isolation', 'scripts/herdr-orch.mjs', 'if (!o.cmd && !exclusiveWorktree(ctx, record, entry, state))', 'if (false)', 'shared checkout refuses'],
   ['template quoting', 'scripts/lib/launch.mjs', 'command ? commandWords(command) : null', "command ? command.trim().split(/\\s+/) : null", 'template resume preserves'],
   ['raw template lookup', 'scripts/herdr-orch.mjs', '!o.cmd && spec.template ? hc', '!o.cmd ? hc', 'template resume preserves'],

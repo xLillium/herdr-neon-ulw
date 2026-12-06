@@ -525,6 +525,13 @@ function exclusiveWorktree(ctx, record, entry, state) {
     && !Object.values(state.lanes).some(r => r !== record && r.dispatches?.some(d => path.resolve(d.cwd ?? '') === path.resolve(record.worktreePath)))
 }
 
+function sameRecoveryShell(attempt, meta) {
+  if (!meta) return true
+  if (attempt.shellPid != null && meta.pid != null) return attempt.shellPid === meta.pid
+  if (attempt.terminalCreatedMs != null && meta.created_ms != null) return attempt.terminalCreatedMs === meta.created_ms
+  return true
+}
+
 // Bring back a lane the core lost (status next: relaunch-lost). A kept lane is a shell at its old address:
 // start the resume command there. Otherwise start a new fenced generation in the same worktree.
 async function relaunch(ctx, o) {
@@ -538,8 +545,13 @@ async function relaunch(ctx, o) {
       fail('RELAUNCH_PENDING', 'A launch is already pending for lane ' + lane)
     }
     const row = status(ctx, o, state).terminals.find(t => t.lane === lane && t.active)
-    if (entry.relaunches?.some(r => r.phase === 'pending') && !row.report) {
-      fail('RELAUNCH_PENDING', 'An in-place relaunch is still waiting for its agent status')
+    const meta = row.keep && row.state === 'live' ? hc(['get', row.terminal, '--json']) : null
+    const pendingInPlace = (entry.relaunches ?? []).filter(r => r.mode === 'in-place' && r.phase === 'pending')
+    if (pendingInPlace.length && !row.report) {
+      if (pendingInPlace.some(r => sameRecoveryShell(r, meta))) {
+        fail('RELAUNCH_PENDING', 'An in-place relaunch is still waiting for its agent status')
+      }
+      for (const r of pendingInPlace) r.phase = 'superseded'
     }
     if (row.next !== 'relaunch-lost') fail('NOT_LOST', 'Lane ' + lane + ' is not lost (next: ' + row.next + ')', { next: row.next })
     const spec = launchSpec(record, entry)
@@ -551,9 +563,14 @@ async function relaunch(ctx, o) {
     const { promptPath, reportPath } = receiptPaths(ctx, slug, lane, entry.dispatchId)
     const note = o.message ?? ('Resuming ' + slug + '/' + lane + ' after its session was lost (core restart or reboot). Re-read ' + promptPath +
       ', check ' + reportPath + ' and the worktree for what is already done, then continue.')
-    const meta = row.keep && row.state === 'live' ? hc(['get', row.terminal, '--json']) : null
     const inPlace = meta && POSIX_SHELLS.has(shellName(meta.argv))
-    const attempt = { mode: inPlace ? 'in-place' : 'redispatch', argv, phase: 'pending', at: new Date().toISOString() }
+    const attempt = {
+      mode: inPlace ? 'in-place' : 'redispatch',
+      argv,
+      phase: 'pending',
+      ...(inPlace ? { shellPid: meta.pid ?? null, terminalCreatedMs: meta.created_ms ?? null } : {}),
+      at: new Date().toISOString(),
+    }
     ;(entry.relaunches ??= []).push(attempt)
     if (inPlace) {
       save(ctx, state)
@@ -572,7 +589,17 @@ async function relaunch(ctx, o) {
     const receipt = await finishDispatch(ctx, claim.options, claim.prepared)
     return { mode: 'redispatch', ...receipt, argv }
   }
-  hc(['send', '--json', '--', row.terminal, argv.map(shellWord).join(' ')])
+  try {
+    hc(['send', '--json', '--', row.terminal, argv.map(shellWord).join(' ')])
+  } catch (error) {
+    await locked(ctx, slug, state => {
+      const e = state.lanes[lane].dispatches.find(d => d.dispatchId === entry.dispatchId)
+      const last = e?.relaunches?.at(-1)
+      if (last && last.phase === 'pending') last.phase = 'send-failed'
+      save(ctx, state)
+    })
+    throw error
+  }
   const sent = sendResumeNote(row.terminal, note)
   const ready = osc7501(hc(['get', row.terminal, '--json']).status)
   if (ready) await locked(ctx, slug, state => {
@@ -809,15 +836,17 @@ function status(ctx, o, state) {
       }
     }
   }
+  let remoteMachines = null
   for (const [lane, record] of Object.entries(state.lanes)) {
     const entry = record.dispatches?.find(d => d.dispatchId === record.activeDispatchId)
     if (!entry || terminals.some(t => t.lane === lane && t.active)) continue
     const paths = receiptPaths(ctx, o.slug, lane, entry.dispatchId)
+    if (entry.machine && remoteMachines === null) remoteMachines = queryTerminals(o.slug).machines
     const t = {
       lane, dispatchId: entry.dispatchId, terminal: entry.terminal ?? null, active: true, stale: false,
       state: 'gone', keep: Boolean(launchSpec(record, entry).keep), reason: null, report: null,
       result: resultOf(paths.reportPath), ...paths,
-      unavailable: Boolean(entry.machine && !queryTerminals(o.slug).machines.some(m => m.name === entry.machine && m.state === 'connected')),
+      unavailable: Boolean(entry.machine && !remoteMachines.some(m => m.name === entry.machine && m.state === 'connected')),
     }
     terminals.push({ ...t, next: classifyLane(t, threshold) })
   }
