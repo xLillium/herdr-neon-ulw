@@ -57,15 +57,19 @@ hc run --bg --keep --outlive-parent --name neon --cwd <repo> agy --model gemini-
 | Templates | `hc templates --json` → `{templates:[{name,description,command,error}]}` |
 | List terminals | `hc ls [--all] [--label ulw.slug=<slug>] [--table] [--json]` |
 | One terminal | `hc get <t> --json` → `state`, `status` (OSC 7501), `foreground.cwd`, `first_message`, `labels`, `exit_code` |
+| Answer a blocked lane | `node scripts/herdr-orch.mjs respond --slug <slug> --lane <lane> (--surface \| --deny [--message TEXT] \| --answer TEXT)`: refuses `ANSWER_REFUSED` (not a question), `ASK_USER` (auth deny), `INSPECT_REQUIRED` (unlabeled deny), `BLOCK_CHANGED` (question changed before sending); answers must be one line |
+| Recover a run | `node scripts/herdr-orch.mjs resume --slug <slug>` → `ledgerTail`, `lanes[].next`, `lost`, `attention`, `git`, `worktrees`, `nextActions` |
+| Relaunch lost lane | `node scripts/herdr-orch.mjs relaunch --slug <slug> --lane <lane> [--cmd JSON] [--message TEXT]` → `mode: in-place` (confirmed POSIX shell) or `redispatch` (new generation); implicit session selection requires a lane-exclusive worktree, otherwise supply `--cmd` |
+| Lanes' 7501 | `node scripts/herdr-orch.mjs status --slug <slug>` → per lane `report` (`state`, `kind`, `msg`, `title`, `progress`, `app`), `counts`, and `attention` (blocked/error lanes with `next`) |
 | Start agent | `hc run --bg --name <name> --cwd <dir> [--on <m>] [--label K=V]... [--no-notify] [--outlive-parent] [--keep] [--rm] <template\|cmd> [task]` |
 | Read screen | `hc read <t> --lines <N>` (ANSI-stripped; `--lines 0` = visible screen only) |
-| Wait | `hc wait --children any` · `hc wait --children all` · `hc wait <t> [--output X] [--timeout S]` |
+| Wait | `node scripts/herdr-orch.mjs wait --slug <slug> [--timeout S]` (one `hc wait --children any` + lane `event`/`woke`/`next`) · raw `hc wait --children any` · `hc wait --children all` · `hc wait <t> [--output X] [--timeout S]` |
 | Message | `hc send <t> "<text>" [--if idle\|working] [--wait] [--timeout S] [--force]` |
 | Stop a turn | `hc interrupt <t> [--timeout S]` → `{outcome: stopped\|exited\|still_working\|unknown, key}` |
 | Keys | `hc keys <t> <keys...>` (`enter`, `esc`, `tab`, `up`, `down`, `ctrl+c`, `alt+x`, `f5`, `a`) |
 | Labels | `hc label <t> k=v ...` (`k=` removes) |
 | End / remove | `hc kill <t>` then `hc rm <t>` (only terminals you started) |
-| Recover lost | `hc keep <t>` (or `run --keep`): restarts in place via the program's OSC 7577 resume command |
+| Recover lost | `hc keep <t>` (or `run --keep`): keeps the terminal address and restores a login shell; `relaunch` explicitly resumes the agent |
 | Send a file | `hc put <t> <file>` (prints where it landed on the terminal's machine) |
 | No-terminal cmd | `hc exec [--on <m>] [--cwd <dir>] [--timeout S≤600] <argv...>` (exact output + exit code) |
 | Remote files | `hc file read\|write\|edit [--on <m>] <path>` (`edit --old X --new Y`, all-or-nothing) |
@@ -90,11 +94,18 @@ Errors are `{error: {kind, message, hint}}` on stderr.
 
 - **OSC 7501** = the program's own status record: `state` ∈ `idle | working | done | blocked | error`, plus
   optional `kind` (`permission | question | auth`, blocked only), `msg`, `title`, `progress`. Words are the
-  program's own; **never guess status from screen text**. Plain programs (shells, builds) report none, so
+  program's own; **never guess status from screen text**. `hc get` keeps the whole record (`msg`/`title` decoded);
+  `hc ls` rows carry only the `state` word, so read a lane's `kind` and `msg` through `hc get` or `herdr-orch.mjs status`. Plain programs (shells, builds) report none, so
   `hc wait <t>` waits for exit.
-- **OSC 7577** = the program's resume command. `--keep` / `hc keep <t>` uses it to bring a lost terminal back
-  in place (signal death or host loss); ordinary exits and `hc kill` stay final. Windows resume requires PowerShell
-  and an unelevated core.
+- **After a core restart or reboot** every program has stopped: lanes report `reason: stopped_by_restart` (finished, no exit
+  code), and kept ones are live again as a bare shell at the same address. `herdr-orch.mjs status`/`wait` mark both
+  `next: relaunch-lost` unless a completed report needs verification or a live report requires attention
+  (with `reason`, `exitCode`, `signal`, `keep` on each listed lane), so they are never mistaken for real exits.
+- **OSC 7577** carries program resume metadata. Core recovery restores a kept terminal as a login shell; it never
+  reruns the original assignment. Use `resume --slug <slug>` first, then `relaunch` for `relaunch-lost` lanes.
+  Pending relaunches are claimed under the state lock, and follow-up notes require a reported idle agent.
+  `wait.lost` and `resume.lost` both contain lane objects, including gone active lanes. Completed results take precedence
+  over recovery, but non-zero exit codes always require inspection. Offline remote lanes require reconnection.
 - **Readiness / `ready: quiet`:** deliveries (`send`, `keys`, template first messages) go in after ~3 s of output
   quiet (or once a person's draft is sent/cleared). Template launches allow up to 60 s for readiness. For an agent
   that never reports OSC 7501 idle at startup, a template can declare `ready: quiet` so quiet output counts as
@@ -151,7 +162,9 @@ unsent first message even across core restarts.
   `<hc from="t7 name">...</hc>` messages reach Neon **only after the current tool call ends**.
 - `--children any`: next child news (turn ended, blocked, error, exit) or a message to Neon.
   `--children all`: until no child is working (or a message interrupts).
-- `reason` handling:
+- Prefer `node scripts/herdr-orch.mjs wait --slug <slug>`: the same single wait, plus `event` (`lane | message | idle | timeout`), the
+  `woke` lanes with their OSC 7501 `report` and `next`, `attention`, `counts`, and `finished`. hc names the children that stopped
+  but not why, and may not name one that exited, so read `finished` too. Raw `reason` handling:
 
 | `reason` | Meaning | Next action |
 |---|---|---|

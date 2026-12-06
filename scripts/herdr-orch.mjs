@@ -4,15 +4,21 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { osc7501, resultOf, silentSeconds, recovered, classifyLane, attentionOf, lostLanes, launchSpec, shellName, POSIX_SHELLS } from './lib/lane-state.mjs'
+import { resumeArgv, shellWord } from './lib/launch.mjs'
 
 const usage = [
   'preflight [--cwd DIR]',
   'worktree create --slug SLUG --lane LANE [--base REF] [--cwd DIR]',
   'worktree diff --slug SLUG --lane LANE [--owned PATHS] [--cwd DIR]',
   'worktree cleanup --slug SLUG [--lane LANE] [--cwd DIR]',
-  'dispatch --slug SLUG --lane LANE --role ROLE --family FAMILY (--template NAME | --cmd JSON_ARGV) (--task TEXT | --brief-file FILE) [--name NAME] [--cwd DIR] [--worktree PATH] [--on MACHINE] [--no-notify]',
+  'dispatch --slug SLUG --lane LANE --role ROLE --family FAMILY (--template NAME | --cmd JSON_ARGV) (--task TEXT | --brief-file FILE) [--name NAME] [--cwd DIR] [--worktree PATH] [--on MACHINE] [--no-notify] [--keep]',
   'repair --slug SLUG --lane LANE (--message TEXT | --message-file FILE) [--terminal ADDRESS] [--if working|idle] [--interrupt] [--force] [--cwd DIR]',
   'status --slug SLUG [--cwd DIR]',
+  'wait --slug SLUG [--timeout SECONDS] [--cwd DIR]',
+  'relaunch --slug SLUG --lane LANE [--cmd JSON_ARGV] [--message TEXT] [--cwd DIR]',
+  'respond --slug SLUG --lane LANE (--surface | --deny | --answer TEXT) [--message TEXT] [--cwd DIR]',
+  'resume --slug SLUG [--cwd DIR]',
   'inspect --terminal ADDRESS [--lines N]',
   'steer --terminal ADDRESS (--message TEXT | --message-file FILE) [--if working|idle] [--interrupt] [--force]',
   'validate-review --file FILE [--require-scenario NAMES]',
@@ -20,7 +26,7 @@ const usage = [
   'install-hooks [--dest FILE] [--force]',
   'teardown --slug SLUG [--keep-worktrees] [--cwd DIR]',
 ]
-const switches = new Set(['no-notify', 'interrupt', 'force', 'keep-worktrees'])
+const switches = new Set(['no-notify', 'keep', 'interrupt', 'force', 'keep-worktrees', 'surface', 'deny'])
 const identifier = /^[a-z0-9][a-z0-9_-]{0,31}$/
 const hcBin = process.env.HERDR_ORCH_HC_BIN || 'hc'
 const herdrBin = process.env.HERDR_ORCH_HERDR_BIN || 'herdr'
@@ -387,6 +393,7 @@ function prepareDispatch(ctx, o, state, argv, task) {
     'Write detailed evidence to ' + reportPath + '.',
     'If assigned a structured review, write the verdict to ' + reviewPath + '.',
     ...(o.on ? ['These artifact paths are on the orchestrator machine. Use the shared filesystem or hc file write on the parent machine.'] : []),
+    ...(role !== 'review' ? ['End the report file with one line the orchestrator parses: ULW-RESULT: DONE|BLOCKED|FAILED <one-line summary>.'] : []),
     'When finished or blocked, report back via ' + reportTarget + '. Include the assignment ID and artifact path.',
     '', expandedTask,
   ].join('\n')
@@ -403,15 +410,23 @@ function prepareDispatch(ctx, o, state, argv, task) {
   if (cwd) args.push('--cwd', cwd)
   if (o.on) args.push('--on', o.on)
   if (o['no-notify']) args.push('--no-notify')
-  for (const [k, v] of Object.entries({ slug, lane, role, dispatch: dispatchId, family, repo: ctx.repoId })) {
+  // A kept lane survives a core restart or reboot as a shell at the same address (hc never reruns its task).
+  if (o.keep) args.push('--keep')
+  // ulw.root lets other tools (a dashboard, a later session) find this run's state from the lane alone.
+  for (const [k, v] of Object.entries({ slug, lane, role, dispatch: dispatchId, family, repo: ctx.repoId, root: ctx.root })) {
     args.push('--label', 'ulw.' + k + '=' + v)
   }
-  const entry = { dispatchId, name, cwd, role, family, machine: o.on, launcherPid: process.pid, phase: 'launching', reportPath, reviewPath, promptPath, launchMessage }
+  const spec = o[BASE_SPEC] ?? { command: argv, template: o.template ?? null }
+  const launchedArgv = o[SEPARATE_TASK] ? argv : [...argv, launchMessage]
+  const entry = { dispatchId, name, cwd, role, family, machine: o.on, keep: Boolean(o.keep),
+    command: spec.command, baseCommand: spec.command, template: spec.template, launchedArgv,
+    launcherPid: process.pid, phase: 'launching', reportPath, reviewPath, promptPath, launchMessage }
   history.push(entry)
   // Reserve before spawning. Even an ambiguous launch or process failure must
   // not reuse a generation already printed on a live terminal.
   save(ctx, state)
-  return { args: [...args, ...argv, launchMessage], dispatchId, launchMessage, promptPath }
+  // A resume command must start bare (`codex resume --last <x>` reads <x> as a session name): its task is sent after launch.
+  return { args: [...args, ...launchedArgv], dispatchId, launchMessage, promptPath }
 }
 
 async function dispatch(ctx, o) {
@@ -419,6 +434,12 @@ async function dispatch(ctx, o) {
   const argv = commandArgv(o)
   const task = readInput(o, 'task', 'brief-file')
   const { args, dispatchId, launchMessage, promptPath } = await locked(ctx, slug, state => prepareDispatch(ctx, o, state, argv, task))
+  return finishDispatch(ctx, o, { args, dispatchId, launchMessage, promptPath })
+}
+
+async function finishDispatch(ctx, o, prepared) {
+  const { slug, lane } = o
+  const { args, dispatchId, launchMessage, promptPath } = prepared
   // Readiness can take a minute. Other lanes must be able to reserve and
   // launch while this agent boots. Fence completions by generation order.
   let result, terminal
@@ -431,6 +452,10 @@ async function dispatch(ctx, o) {
       save(ctx, state)
     })
     throw error
+  }
+  if (o[SEPARATE_TASK]) {
+    const sent = sendResumeNote(terminal, launchMessage)
+    result.first_message = sent ? { sent: true, started: sent.started ?? null } : { sent: false, reason: 'resume note not delivered' }
   }
   const firstMessageSent = result.first_message?.sent ?? (o.template ? false : null)
   let firstMessageStarted = result.first_message?.started ?? (o.template ? null : null)
@@ -479,6 +504,139 @@ async function dispatch(ctx, o) {
     receipt.nextAction = 'First message was pasted but the turn did not start. Inspect hc read ' + terminal + ' --lines 20: if text is sitting unsubmitted in the input box, run hc keys ' + terminal + ' enter (do NOT resend the whole prompt).'
   }
   return receipt
+}
+
+// How each agent family picks its last session back up in the same folder. A template lane resumes with
+// the template's own command (models and flags kept) plus these arguments.
+const SEPARATE_TASK = Symbol('separate task')
+const BASE_SPEC = Symbol('base launch specification')
+
+function sendResumeNote(terminal, note) {
+  const meta = hc(['get', terminal, '--json'])
+  if (meta.state !== 'live' || osc7501(meta.status)?.state !== 'idle') return null
+  return optional(() => hc(['send', '--json', '--if', 'idle', '--', terminal, note]))
+}
+
+function exclusiveWorktree(ctx, record, entry, state) {
+  if (entry.machine || !record.worktreePath || path.resolve(entry.cwd ?? '') !== path.resolve(record.worktreePath)) return false
+  const registered = inventory(ctx, state.slug).worktrees
+  return registered.includes(path.resolve(record.worktreePath))
+    && Object.values(state.lanes).filter(r => r.worktreePath && path.resolve(r.worktreePath) === path.resolve(record.worktreePath)).length === 1
+    && !Object.values(state.lanes).some(r => r !== record && r.dispatches?.some(d => path.resolve(d.cwd ?? '') === path.resolve(record.worktreePath)))
+}
+
+// Bring back a lane the core lost (status next: relaunch-lost). A kept lane is a shell at its old address:
+// start the resume command there. Otherwise start a new fenced generation in the same worktree.
+async function relaunch(ctx, o) {
+  const { slug, lane } = o
+  const expected = readState(ctx, slug).lanes[lane]?.activeDispatchId
+  const claim = await locked(ctx, slug, state => {
+    const record = state.lanes[lane]
+    const entry = record?.dispatches?.find(d => d.dispatchId === record.activeDispatchId)
+    if (!entry) fail('NO_LANE', 'No active dispatch for lane ' + lane)
+    if (record.activeDispatchId !== expected || record.dispatches.some(d => d.phase === 'launching')) {
+      fail('RELAUNCH_PENDING', 'A launch is already pending for lane ' + lane)
+    }
+    const row = status(ctx, o, state).terminals.find(t => t.lane === lane && t.active)
+    if (entry.relaunches?.some(r => r.phase === 'pending') && !row.report) {
+      fail('RELAUNCH_PENDING', 'An in-place relaunch is still waiting for its agent status')
+    }
+    if (row.next !== 'relaunch-lost') fail('NOT_LOST', 'Lane ' + lane + ' is not lost (next: ' + row.next + ')', { next: row.next })
+    const spec = launchSpec(record, entry)
+    if (!o.cmd && !exclusiveWorktree(ctx, record, entry, state)) {
+      fail('SESSION_ISOLATION', 'Implicit last-session recovery requires a lane-exclusive worktree; pass --cmd with the intended session')
+    }
+    const listed = !o.cmd && spec.template ? hc(['templates', '--json']) : []
+    const argv = o.cmd ? commandArgv({ cmd: o.cmd }) : resumeArgv(spec, listed.templates ?? listed)
+    const { promptPath, reportPath } = receiptPaths(ctx, slug, lane, entry.dispatchId)
+    const note = o.message ?? ('Resuming ' + slug + '/' + lane + ' after its session was lost (core restart or reboot). Re-read ' + promptPath +
+      ', check ' + reportPath + ' and the worktree for what is already done, then continue.')
+    const meta = row.keep && row.state === 'live' ? hc(['get', row.terminal, '--json']) : null
+    const inPlace = meta && POSIX_SHELLS.has(shellName(meta.argv))
+    const attempt = { mode: inPlace ? 'in-place' : 'redispatch', argv, phase: 'pending', at: new Date().toISOString() }
+    ;(entry.relaunches ??= []).push(attempt)
+    if (inPlace) {
+      save(ctx, state)
+      return { row, entry, argv, note, attempt }
+    }
+    const options = {
+      slug, lane, role: entry.role, family: entry.family, cmd: JSON.stringify(argv), task: note,
+      keep: Boolean(spec.keep), worktree: entry.cwd ?? undefined, on: entry.machine ?? undefined,
+      [SEPARATE_TASK]: true, [BASE_SPEC]: spec,
+    }
+    const prepared = prepareDispatch(ctx, options, state, argv, note)
+    return { row, entry, argv, note, options, prepared }
+  })
+  const { row, entry, argv, note } = claim
+  if (claim.prepared) {
+    const receipt = await finishDispatch(ctx, claim.options, claim.prepared)
+    return { mode: 'redispatch', ...receipt, argv }
+  }
+  hc(['send', '--json', '--', row.terminal, argv.map(shellWord).join(' ')])
+  const sent = sendResumeNote(row.terminal, note)
+  const ready = osc7501(hc(['get', row.terminal, '--json']).status)
+  if (ready) await locked(ctx, slug, state => {
+    const e = state.lanes[lane].dispatches.find(d => d.dispatchId === entry.dispatchId)
+    e.relaunches.at(-1).phase = 'started'
+    save(ctx, state)
+  })
+  return { slug, lane, mode: 'in-place', terminal: row.terminal, dispatchId: entry.dispatchId, argv, noteSent: Boolean(sent),
+    ...(sent ? {} : { nextAction: 'Inspect hc read ' + row.terminal + ', then deliver the resume note only after the agent is ready.', note }) }
+}
+
+// SKILL.md's blocked safety as one command, for the lane the core says is blocked. surface hands the dialog
+// to the user untouched; deny escapes it and re-steers (never for auth: only the user signs in); answer
+// types an answer and is only for a question, never a permission or a login.
+function respond(ctx, o) {
+  const modes = ['surface', 'deny', 'answer'].filter(m => m in o)
+  if (modes.length !== 1) fail('USAGE', 'Supply exactly one of --surface, --deny and --answer')
+  const mode = modes[0]
+  if ('message' in o && mode !== 'deny') fail('USAGE', '--message is only valid with --deny')
+  if ('message' in o) required(o.message, '--message')
+  const row = status(ctx, o, readState(ctx, o.slug)).terminals.find(t => t.lane === o.lane && t.active)
+  if (!row || row.state !== 'live') fail('NOT_LIVE', 'No live active terminal for lane ' + o.lane)
+  if (row.report?.state !== 'blocked') fail('NOT_BLOCKED', 'Lane ' + o.lane + ' is not blocked (' + (row.report?.state ?? 'no report') + ')', { next: row.next })
+  const { kind, msg, title } = row.report
+  const base = { slug: o.slug, lane: o.lane, terminal: row.terminal, kind, msg, title, mode }
+  if (mode === 'surface') return { ...base, screen: run(hcBin, ['read', row.terminal, '--lines', '40']), next: 'ask-user' }
+  if (mode === 'answer') {
+    if (kind !== 'question') fail('ANSWER_REFUSED', 'Only a question is answered for the user; a ' + (kind ?? 'unlabeled') + ' block is denied or surfaced', { kind, msg })
+    const answer = required(o.answer, '--answer')
+    if (/[\r\n\u2028\u2029]/.test(answer)) fail('USAGE', '--answer must be one line')
+    const fresh = hc(['get', row.terminal, '--json'])
+    const report = osc7501(fresh.status)
+    if (fresh.state !== 'live' || report?.state !== 'blocked' || report.kind !== kind || report.msg !== msg || (fresh.turn ?? null) !== row.turn) {
+      fail('BLOCK_CHANGED', 'The blocked question changed; inspect it again before answering')
+    }
+    return { ...base, sent: hc(['send', '--json', '--force', '--', row.terminal, answer]), next: 'keep-waiting' }
+  }
+  if (kind === 'auth') fail('ASK_USER', 'A login is the user\'s: surface it instead', { kind, msg })
+  if (!['permission', 'question'].includes(kind)) fail('INSPECT_REQUIRED', 'Inspect an unlabeled block before sending anything', { kind, msg })
+  const keys = hc(['keys', row.terminal, 'esc', '--json'])
+  const steered = 'message' in o ? hc(['send', '--json', '--', row.terminal, o.message]) : null
+  return { ...base, keys, steered, next: 'keep-waiting' }
+}
+
+// Where a run stands, in one call, for an orchestrator coming back after a restart, a reboot or a compaction:
+// the ledger, every lane's next step (including lanes whose terminal is gone), git and the run's worktrees.
+function resumeView(ctx, o) {
+  const state = readState(ctx, o.slug)
+  const snapshot = status(ctx, o, state)
+  const ledgerPath = ctx.scratch(o.slug + '.md')
+  const ledgerTail = fs.existsSync(ledgerPath) ? fs.readFileSync(ledgerPath, 'utf8').split(/\r?\n/).slice(-40).join('\n') : null
+  const lanes = snapshot.terminals.filter(t => t.active).map(t => ({
+    lane: t.lane, dispatchId: t.dispatchId, terminal: t.terminal, state: t.state,
+    keep: t.keep, report: t.report, result: t.result, next: t.next,
+  }))
+  const head = optional(() => git(ctx.root, 'rev-parse', '--short', 'HEAD').trim())
+  return {
+    slug: o.slug, root: ctx.root, ledgerPath: ledgerTail == null ? null : ledgerPath, ledgerTail,
+    git: { branch: optional(() => git(ctx.root, 'rev-parse', '--abbrev-ref', 'HEAD').trim()), head, dirty: optional(() => git(ctx.root, 'status', '--porcelain').trim().length > 0) },
+    worktrees: optional(() => inventory(ctx, o.slug).worktrees) ?? [],
+    lanes, attention: snapshot.attention, counts: snapshot.counts,
+    lost: lostLanes(snapshot.terminals),
+    nextActions: lanes.filter(l => !['keep-waiting', 'stale'].includes(l.next)).map(l => l.lane + ': ' + l.next),
+  }
 }
 
 function runInterruptAndSend(terminal, message, { ifStatus, interrupt, force }) {
@@ -559,9 +717,11 @@ async function repair(ctx, o) {
         })
       }
     }
+    const spec = launchSpec(record, active)
     const entry = {
       dispatchId, name: active.name, cwd: active.cwd, role: active.role, family: active.family,
-      machine: active.machine, terminal, launcherPid: process.pid, phase: 'sending',
+      machine: active.machine, terminal, ...spec,
+      baseCommand: spec.command, launcherPid: process.pid, phase: 'sending',
       repairedFrom: prevActive, reportPath, reviewPath, promptPath,
     }
     history.push(entry)
@@ -623,6 +783,7 @@ function listTerminals(ctx, slug, state, verifyMachines = false) {
 }
 
 function status(ctx, o, state) {
+  const threshold = silentSeconds(process.env.HERDR_ORCH_SILENT_SECONDS)
   const terminals = listTerminals(ctx, o.slug, state).map(t => {
     const lane = t.labels['ulw.lane']
     const dispatchId = t.labels['ulw.dispatch']
@@ -633,11 +794,13 @@ function status(ctx, o, state) {
     const paths = entry ? receiptPaths(ctx, o.slug, lane, dispatchId) : {}
     return {
       terminal, name: t.name, lane, dispatchId, role: t.labels['ulw.role'], family: t.labels['ulw.family'],
-      active, stale: !active, state: t.state, status: t.status, cwd: t.foreground?.cwd ?? t.cwd,
-      ...paths, reportExists: Boolean(paths.reportPath && fs.existsSync(paths.reportPath)),
+      active, stale: !active, parent: t.parent ?? null, machine: terminal.includes('/') ? terminal.split('/')[0] : null, state: t.state, reason: t.reason ?? null, exitCode: t.exit_code ?? null, signal: t.signal ?? null,
+      keep: Boolean(t.keep), recovered: recovered(t, entry && launchSpec(record, entry)), status: t.status, report: osc7501(t.status), turn: t.turn ?? null, cwd: t.foreground?.cwd ?? t.cwd,
+      silentForSeconds: t.state === 'live' && !osc7501(t.status) && t.created_ms ? Math.max(0, Math.floor((Date.now() - t.created_ms) / 1000)) : null,
+      ...paths, reportExists: Boolean(paths.reportPath && fs.existsSync(paths.reportPath)), result: resultOf(paths.reportPath),
       reviewExists: Boolean(paths.reviewPath && fs.existsSync(paths.reviewPath)),
     }
-  })
+  }).map(t => ({ ...t, next: classifyLane(t, threshold) }))
   const unlistedDispatches = []
   for (const [lane, record] of Object.entries(state.lanes)) {
     for (const d of record.dispatches ?? []) {
@@ -646,7 +809,50 @@ function status(ctx, o, state) {
       }
     }
   }
-  return { slug: o.slug, terminals, unlistedDispatches }
+  for (const [lane, record] of Object.entries(state.lanes)) {
+    const entry = record.dispatches?.find(d => d.dispatchId === record.activeDispatchId)
+    if (!entry || terminals.some(t => t.lane === lane && t.active)) continue
+    const paths = receiptPaths(ctx, o.slug, lane, entry.dispatchId)
+    const t = {
+      lane, dispatchId: entry.dispatchId, terminal: entry.terminal ?? null, active: true, stale: false,
+      state: 'gone', keep: Boolean(launchSpec(record, entry).keep), reason: null, report: null,
+      result: resultOf(paths.reportPath), ...paths,
+      unavailable: Boolean(entry.machine && !queryTerminals(o.slug).machines.some(m => m.name === entry.machine && m.state === 'connected')),
+    }
+    terminals.push({ ...t, next: classifyLane(t, threshold) })
+  }
+  const attention = terminals.flatMap(t => {
+    const next = attentionOf(t, threshold)
+    return next ? [{ terminal: t.terminal, lane: t.lane, dispatchId: t.dispatchId, state: t.report?.state ?? null, kind: t.report?.kind ?? null, msg: t.report?.msg ?? null, silentForSeconds: t.silentForSeconds, next }] : []
+  })
+  const counts = {}
+  for (const t of terminals) if (t.active && t.state === 'live') counts[t.report?.state ?? 'unreported'] = (counts[t.report?.state ?? 'unreported'] ?? 0) + 1
+  return { slug: o.slug, terminals, attention, counts, unlistedDispatches }
+}
+
+// One wake of the run loop: exactly one `hc wait --children any` (the zero-poll rule), then the lanes'
+// own OSC 7501 records. hc names the children that stopped but not why, and an exited child may not be
+// named at all, so the snapshot taken after the wake is what says which lane needs what.
+function waitLanes(ctx, o) {
+  if (o.timeout !== undefined && (!/^\d+$/.test(o.timeout) || Number(o.timeout) < 1)) fail('USAGE', '--timeout must be a positive number of seconds')
+  const raw = hc(['wait', '--children', 'any', '--json', ...(o.timeout ? ['--timeout', o.timeout] : [])])
+  // On a timeout (or a message to the parent) hc lists every child that isn't working, news or not: only
+  // a real wake names the lanes that just stopped. Known blocks stay visible through `attention`.
+  const stopped = []
+  const walk = rows => { for (const c of rows ?? []) { if (c.ended) stopped.push(address(c.terminal)); walk(c.children) } }
+  if (raw.reason !== 'timeout' && raw.reason !== 'message') walk(raw.children)
+  const snapshot = status(ctx, o, readState(ctx, o.slug))
+  const woke = snapshot.terminals.filter(t => stopped.includes(t.terminal))
+  const event = raw.reason === 'timeout' ? 'timeout' : raw.reason === 'message' ? 'message' : stopped.length ? 'lane' : snapshot.counts.working ? 'working' : 'idle'
+  return {
+    slug: o.slug, event, woke,
+    // Helpers outside this slug (checks, servers) that stopped: not lanes, but the wake was theirs.
+    otherChildren: stopped.filter(a => !woke.some(t => t.terminal === a)),
+    attention: snapshot.attention, counts: snapshot.counts,
+    finished: snapshot.terminals.filter(t => t.active && t.state === 'finished').map(t => ({ terminal: t.terminal, lane: t.lane, dispatchId: t.dispatchId, reason: t.reason, exitCode: t.exitCode, next: t.next })),
+    // Lanes the core lost (a restart or reboot), finished or back as a kept shell: resume or redispatch them.
+    lost: lostLanes(snapshot.terminals),
+  }
 }
 
 function inspect(o) {
@@ -834,6 +1040,10 @@ async function main(args) {
   if (command === 'steer') return steer(o)
   const ctx = repo(o)
   if (command === 'status') return status(ctx, o, readState(ctx, o.slug))
+  if (command === 'wait') return waitLanes(ctx, o)
+  if (command === 'relaunch') return relaunch(ctx, o)
+  if (command === 'respond') return respond(ctx, o)
+  if (command === 'resume') return resumeView(ctx, o)
   if (command === 'worktree diff') return diffWorktree(ctx, o, readState(ctx, o.slug))
   if (command === 'dispatch') return dispatch(ctx, o)
   if (command === 'repair') return repair(ctx, o)
